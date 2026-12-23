@@ -7,10 +7,9 @@ Subject: [PATCH] [ROCm][DSv4] Score the sparse-indexer prefill on ShardQ token
 Backport to v0.32 of https://github.com/vllm-project/vllm/pull/70007.
 Upstream author: pei.zhang <pei.zhang@amd.com>
 
-Project only this rank's indexer queries in the v0.32 fused path.
-Keep the compressor and attention on all rows.
-Omit the ROCm model hooks and attention backend changes. The MUSA
-backend enables the indexer optimization separately.
+Backport the DeepSeek-V4 indexer query path, including the upstream
+_q_rope_quant wrapper missing in v0.32. Leave backend enablement
+to the platform. The compressor and attention still see all rows.
 The following authorship and sign-offs are from the original commit:
 
 Signed-off-by: pei.zhang <pei.zhang@amd.com>
@@ -21,11 +20,11 @@ Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
 
 Musa-Series: 99-upstream/deepseek-v4-indexer-shardq.patch
 ---
- vllm/models/deepseek_v4/attention.py | 38 +++++++++++++++++++++++++---
- 1 file changed, 35 insertions(+), 3 deletions(-)
+ vllm/models/deepseek_v4/attention.py | 62 +++++++++++++++++++++++-----
+ 1 file changed, 52 insertions(+), 10 deletions(-)
 
 diff --git a/vllm/models/deepseek_v4/attention.py b/vllm/models/deepseek_v4/attention.py
-index 60d1169e1c..274f74601d 100644
+index 60d1169e1c..a227a10cab 100644
 --- a/vllm/models/deepseek_v4/attention.py
 +++ b/vllm/models/deepseek_v4/attention.py
 @@ -1291,6 +1291,7 @@ class DeepseekV4Indexer(nn.Module):
@@ -36,7 +35,32 @@ index 60d1169e1c..274f74601d 100644
  
          if vllm_config.kernel_config.enable_jit_warmup:
              from vllm.utils.import_utils import has_cutedsl
-@@ -1347,14 +1348,24 @@ class DeepseekV4Indexer(nn.Module):
+@@ -1307,6 +1308,24 @@ class DeepseekV4Indexer(nn.Module):
+                     else _FUSED_INDEXER_Q_ROPE_QUANT_TRITON_KERNEL
+                 ).register_warmup()
+ 
++    def _q_rope_quant(
++        self,
++        positions: torch.Tensor,
++        q: torch.Tensor,
++        rotary_emb: nn.Module,
++        indexer_weights: torch.Tensor,
++    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
++        """RoPE and quantize the index Q; returns (q_quant, weights)."""
++        return fused_indexer_q_rope_quant(
++            positions,
++            q,
++            rotary_emb.cos_sin_cache,
++            indexer_weights,
++            self.softmax_scale,
++            self.n_head**-0.5,
++            use_fp4=self.use_fp4_kv,
++        )
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -1347,18 +1366,20 @@ class DeepseekV4Indexer(nn.Module):
                      )
                  return None, None, None
  
@@ -54,17 +78,20 @@ index 60d1169e1c..274f74601d 100644
 -            q = self._wq_b_proj(qr, qr_scale)
 +            q = self._wq_b_proj(q_qr, q_qr_scale)
              q = q.view(-1, self.n_head, self.head_dim)
-             return fused_indexer_q_rope_quant(
+-            return fused_indexer_q_rope_quant(
 -                positions,
-+                q_positions,
-                 q,
-                 rotary_emb.cos_sin_cache,
+-                q,
+-                rotary_emb.cos_sin_cache,
 -                indexer_weights,
-+                q_weights,
-                 self.softmax_scale,
-                 self.n_head**-0.5,
-                 use_fp4=self.use_fp4_kv,
-@@ -1380,6 +1391,27 @@ class DeepseekV4Indexer(nn.Module):
+-                self.softmax_scale,
+-                self.n_head**-0.5,
+-                use_fp4=self.use_fp4_kv,
+-            )
++            return self._q_rope_quant(q_positions, q, rotary_emb, q_weights)
+ 
+         if not skip_compressor:
+             # compressor returns None and writes K to the indexer KV cache; the
+@@ -1380,6 +1401,27 @@ class DeepseekV4Indexer(nn.Module):
              q, q_scale = q_quant, None
          return q, q_scale, weights
  

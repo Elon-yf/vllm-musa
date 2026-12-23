@@ -21,7 +21,7 @@ series/
 ├── 00-foundation/           # 1:1 <vllm-path>.patch: csrc, platform, dist, compile, worker hooks
 ├── 01-components/           # 1:1 <vllm-path>.patch: attention, moe, quantization, mamba, spec_decode
 ├── 02-models/               # 1:1 <vllm-path>.patch: model-family adaptations (vllm/models/**, etc.)
-└── 99-upstream/             # upstream backports; review MUSA adaptations on pin bumps
+└── 99-upstream/             # upstream backports, one PR or commit per entry
 ```
 
 Tier dependency & ownership contract:

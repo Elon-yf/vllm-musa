@@ -429,6 +429,7 @@ def test_indexer_build_passes_original_causal_positions(
     enabled, minimum, rank, reuse_schedule, monkeypatch
 ):
     import numpy as np
+    from vllm.utils.torch_utils import async_tensor_h2d
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
     from vllm.v1.attention.ops import shardq
 
@@ -485,19 +486,6 @@ def test_indexer_build_passes_original_causal_positions(
         ),
     )
     launch = Mock()
-    if enabled:
-        copy_to_gpu = _applied_function(
-            "v1/utils.py", "copy_to_gpu", owner="CpuGpuBuffer", PIN_MEMORY=False
-        )
-
-        def cpu_buffer(size):
-            host = torch.empty(size, dtype=torch.int32)
-            buffer = SimpleNamespace(cpu=host, gpu=torch.empty_like(host))
-            buffer.copy_to_gpu = copy_to_gpu.__get__(buffer)
-            return buffer
-
-        builder.shardq_gather_indices = cpu_buffer(common.num_actual_tokens)
-        builder.shardq_query_start_loc = cpu_buffer(common.num_reqs + 1)
     chunk = _applied_function(
         file,
         "build_prefill_chunk_metadata",
@@ -515,6 +503,14 @@ def test_indexer_build_passes_original_causal_positions(
         torch=torch,
         split_decodes_and_prefills=split_decodes_and_prefills,
         build_shardq_split=shardq.build_shardq_split,
+        async_tensor_h2d=async_tensor_h2d,
+        upload_shardq_indices=_applied_function(
+            file,
+            "upload_shardq_indices",
+            np=np,
+            torch=torch,
+            async_tensor_h2d=async_tensor_h2d,
+        ),
         build_prefill_chunk_metadata=chunk,
         DeepseekV32IndexerPrefillMetadata=lambda chunks, **kw: SimpleNamespace(
             chunks=chunks, **kw
@@ -530,6 +526,7 @@ def test_indexer_build_passes_original_causal_positions(
     prefill = build(builder, 0, common).prefill
     sharded = enabled and minimum <= sum(lengths)
     assert old_row_policy.call_count == int(not sharded)
+    assert (prefill.shardq_split is not None) == sharded
     rows = torch.arange(2048)
     if sharded:
         rows = torch.tensor(shardq.build_shardq_split(common, config).local_token_ids)
@@ -1426,6 +1423,13 @@ def test_v4_indexer_projects_only_eligible_rows_but_compresses_all(step, monkeyp
         ln_events=[0, 1],
     )
     indexer._shardq_query_rows = partial(select, indexer)
+    quant = _applied_function(
+        source,
+        "_q_rope_quant",
+        **bindings,
+        fused_indexer_q_rope_quant=lambda p, q, cache, w, *a, **kw: (q, w + p[:, None]),
+    )
+    indexer._q_rope_quant = partial(quant, indexer)
     forward = _applied_function(
         source,
         "forward",
@@ -1433,7 +1437,6 @@ def test_v4_indexer_projects_only_eligible_rows_but_compresses_all(step, monkeyp
         _musa_deepseek_v4_aux_overlap=lambda: False,
         current_platform=SimpleNamespace(is_musa=lambda: True),
         maybe_execute_in_parallel=lambda q, k, *a, **kw: (q(), k()),
-        fused_indexer_q_rope_quant=lambda p, q, cache, w, *a, **kw: (q, w + p[:, None]),
     )
     rotary = SimpleNamespace(cos_sin_cache=None)
     q, _, w = forward(indexer, qr, qr, qr, weights, positions, rotary, qr + 1)
@@ -1505,11 +1508,11 @@ def test_v4_indexer_restores_topk_in_token_order(compact, monkeypatch):
     prefill = SimpleNamespace(
         shardq_gather_indices=rows,
         chunks=[SimpleNamespace(token_start=1, token_end=4)],
+        shardq_split=split,
+        shardq_rows=None,
     )
     meta = SimpleNamespace(
         prefill=prefill,
-        shardq_split=split,
-        shardq_rows=None,
         num_prefills=1,
         num_decode_tokens=1,
         num_decodes=0,
